@@ -16,6 +16,11 @@ on:
 permissions:
   contents: read
 
+# Overlapping runs would overwrite each other's state cache (fingerprints, alert mute).
+concurrency:
+  group: near-square-post
+  cancel-in-progress: false
+
 jobs:
   post:
     runs-on: ubuntu-latest
