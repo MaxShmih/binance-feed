@@ -353,7 +353,7 @@ def _split_hashtags(body: str) -> tuple[str, str]:
     return body.strip(), ""
 
 
-_CASHTAG_NEAR = re.compile(r"(?<!\\w)\\$NEAR(?!\\w)")
+_CASHTAG_NEAR = re.compile(r"(?<!\w)\$NEAR(?!\w)")
 
 CTA_TEMPLATES: tuple[str, ...] = (
     f"Tap $NEAR to open {TARGET_PAIR_DISPLAY} and set alerts.",
@@ -414,17 +414,24 @@ def load_square_content_extra() -> dict[str, Any]:
     return obj
 
 
+# data-api.binance.vision serves public market data and is reachable from US-hosted
+# runners, where api.binance.com answers HTTP 451 (restricted location).
+TICKER_URLS: tuple[str, ...] = (
+    "https://data-api.binance.vision/api/v3/ticker/24hr",
+    "https://api.binance.com/api/v3/ticker/24hr",
+)
+
+
 def fetch_24h_ticker_near() -> dict[str, Any] | None:
-    try:
-        r = httpx.get(
-            "https://api.binance.com/api/v3/ticker/24hr",
-            params={"symbol": TARGET_SPOT_PAIR},
-            timeout=15.0,
-        )
-        r.raise_for_status()
-        return r.json()
-    except Exception:
-        return None
+    for url in TICKER_URLS:
+        try:
+            r = httpx.get(url, params={"symbol": TARGET_SPOT_PAIR}, timeout=15.0)
+            r.raise_for_status()
+            return r.json()
+        except Exception as e:
+            print(f"Ticker: {url} failed — {type(e).__name__}: {e}", file=sys.stderr)
+    print("Ticker: all sources failed, post will be written without numbers.", file=sys.stderr)
+    return None
 
 
 def build_market_snapshot_en(ticker: dict[str, Any] | None) -> str:
@@ -756,10 +763,7 @@ def _parse_account_configs_from_env() -> list[_AccountCfg]:
                 continue
             g = ""
             if not use_proxy:
-                g = _get_key_by_name("GROQ_API_KEY", name)
-                if not g:
-                    missing_groq.append(name)
-                    g = os.environ.get("GROQ_API_KEY", "").strip()
+                g = _get_key_by_name("GROQ_API_KEY", name) or os.environ.get("GROQ_API_KEY", "").strip()
                 if not g:
                     missing_groq.append(name)
             out.append({"name": name, "square_api_key": sq, "groq_api_key": g})
@@ -799,15 +803,30 @@ def _parse_account_configs_from_env() -> list[_AccountCfg]:
     return [{"name": "default", "square_api_key": single, "groq_api_key": groq}]
 
 
+def _llm_error_hint(exc: BaseException) -> str:
+    """Name the key to check when the LLM provider rejects authentication."""
+    for e in (exc, exc.__cause__):
+        if e is None:
+            continue
+        if type(e).__name__ == "AuthenticationError" or getattr(e, "status_code", None) == 401:
+            if _llm_proxy_config():
+                return " -> check FREELLMAPI_API_KEY (Unified API key on the FreeLLMAPI Keys page)"
+            return " -> check GROQ_API_KEY"
+    return ""
+
+
 def _run_for_account(*, cfg: _AccountCfg, snapshot: str, dry_run: bool) -> str | None:
     account = cfg["name"]
     fp_path = _fp_path_for_account(account)
     fp_records = load_fingerprint_records(fp_path)
-    body = generate_post_with_variety(
-        market_snapshot=snapshot,
-        fp_records=fp_records,
-        groq_api_key=cfg.get("groq_api_key", ""),
-    )
+    try:
+        body = generate_post_with_variety(
+            market_snapshot=snapshot,
+            fp_records=fp_records,
+            groq_api_key=cfg.get("groq_api_key", ""),
+        )
+    except Exception as e:
+        raise RuntimeError(f"LLM step: {type(e).__name__}: {e}{_llm_error_hint(e)}") from e
 
     print(f"--- Post (EN) [{account}] ---")
     print(body)
@@ -816,27 +835,23 @@ def _run_for_account(*, cfg: _AccountCfg, snapshot: str, dry_run: bool) -> str |
     if dry_run:
         return None
 
+    # Failures are reported once per run in the summary (see main), not per account.
     try:
         data = publish_square(body, cfg["square_api_key"], content_extra=load_square_content_extra())
     except httpx.HTTPError as e:
-        send_telegram(f"Square HTTP error\n{TARGET_SPOT_PAIR}\naccount={account}\n{e}")
-        raise
+        raise RuntimeError(f"Square step: {type(e).__name__}: {e}") from e
 
     code = data.get("code")
     if code != "000000":
         msg = data.get("message")
         msg_l = (str(msg) or "").lower()
-        err = json.dumps(data, ensure_ascii=False, indent=2)
         if str(code) == "220009" or "limit" in msg_l or "exceed" in msg_l:
             print(
                 f"[{account}] Hint: Square OpenAPI hit a frequency/daily limit. "
                 "Reduce cron frequency per account or stagger schedules.",
                 file=sys.stderr,
             )
-        send_telegram(
-            f"Square rejected\n{TARGET_SPOT_PAIR}\naccount={account}\n{data.get('message') or err[:500]}"
-        )
-        raise RuntimeError(f"Square API rejected for {account}: code={code!r} message={msg!r}")
+        raise RuntimeError(f"Square step: rejected code={code!r} message={msg!r}")
 
     cid = (data.get("data") or {}).get("id")
     url = f"https://www.binance.com/square/post/{cid}" if cid else None
@@ -857,6 +872,43 @@ def _run_for_account(*, cfg: _AccountCfg, snapshot: str, dry_run: bool) -> str |
     if not tg_ok:
         print(f"[{account}] Telegram: notification was not delivered (see logs above).", file=sys.stderr)
     return url
+
+
+def _repeat_alert_hours() -> float:
+    raw = os.environ.get("TG_REPEAT_ALERT_HOURS", "6").strip()
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 6.0
+
+
+def _alert_state_path() -> Path:
+    raw_dir = os.environ.get("POST_FINGERPRINT_DIR", "").strip()
+    base = Path(raw_dir) if raw_dir else (_ROOT / "data")
+    base.mkdir(parents=True, exist_ok=True)
+    return base / "last_failure_alert.json"
+
+
+def _should_send_failure_alert(text: str) -> bool:
+    """Send a failure summary only when it changed or the mute window has passed."""
+    path = _alert_state_path()
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    now = time.time()
+    try:
+        prev = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        prev = {}
+    if prev.get("d") == digest and now - float(prev.get("ts", 0)) < _repeat_alert_hours() * 3600:
+        return False
+    path.write_text(json.dumps({"d": digest, "ts": now}), encoding="utf-8")
+    return True
+
+
+def _clear_failure_alert() -> None:
+    try:
+        _alert_state_path().unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def main() -> None:
@@ -949,9 +1001,17 @@ def main() -> None:
         for name, url in sorted(published):
             summary_lines.append(f"OK  account={name}" + (f"  {url}" if url else ""))
     if failures:
-        for f in failures:
+        for f in sorted(failures):
             summary_lines.append(f"ERR {f}")
-    send_telegram("\n".join(summary_lines))
+    summary = "\n".join(summary_lines)
+    if failures and not published:
+        if _should_send_failure_alert(summary):
+            send_telegram(summary + f"\n(same error is muted for {_repeat_alert_hours():g}h)")
+        else:
+            print("Telegram: same failure as last alert, muted.", file=sys.stderr)
+    else:
+        _clear_failure_alert()
+        send_telegram(summary)
 
     if failures:
         # Exit non-zero so cron can alert; Telegram is already attempted per-account on known failures.

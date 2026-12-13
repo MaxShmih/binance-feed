@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -44,9 +45,11 @@ def main() -> None:
             data = _get_updates(token, offset)
         except urllib.error.HTTPError as e:
             print(e.read().decode(), file=sys.stderr)
+            time.sleep(5)
             continue
         except Exception as e:
             print(e, file=sys.stderr)
+            time.sleep(5)
             continue
         if not data.get("ok"):
             print(json.dumps(data, indent=2))
