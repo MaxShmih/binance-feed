@@ -663,7 +663,9 @@ def generate_post_with_variety(
     chosen_style = style_a
     chosen_temp = temp_a
     attempts = _groq_generation_attempts()
-    for attempt in range(attempts):
+    body: str | None = None
+    last_reject = ""
+    for attempt in range(attempts + 1):
         messages = _chat_messages(
             market_snapshot=market_snapshot,
             style_brief=chosen_style,
@@ -671,13 +673,51 @@ def generate_post_with_variety(
             retry_note=retry_note,
         )
         raw = _llm_complete(messages, model=model, temp=chosen_temp, api_key=groq_api_key)
+        reject = _reject_reason(raw)
+        if reject:
+            last_reject = reject
+            print(f"LLM output rejected ({reject}), retrying.", file=sys.stderr)
+            retry_note = "RETRY: output ONLY the finished post text. No planning, no notes, no analysis of the task."
+            chosen_temp = temp_b
+            continue
         body = finalize_post_body(raw)
         if body_digest(body) not in known_d:
             return body
         retry_note = "RETRY: new hook + shape vs digests; same snapshot numbers OK."
         chosen_style = style_b
         chosen_temp = temp_b
+    if body is None:
+        raise RuntimeError(f"LLM returned no usable post ({last_reject}); nothing published")
     return body
+
+
+# Reasoning models (e.g. gpt-oss) sometimes return their planning instead of the post.
+_REASONING_MARKERS = (
+    "we need to",
+    "we have to",
+    "we must",
+    "let's craft",
+    "let me craft",
+    "snapshot",
+    "paragraph1",
+    "paragraph 1:",
+    "format:",
+    "hook:",
+    "data rules",
+    "the user wants",
+)
+
+
+def _reject_reason(text: str) -> str:
+    low = text.lower()
+    if "#near" not in low:
+        return "no #near hashtag (truncated or not a post)"
+    for m in _REASONING_MARKERS:
+        if m in low:
+            return f"looks like model reasoning ({m!r})"
+    if len(text) > 1800:
+        return "too long"
+    return ""
 
 
 def _strip_wrapping(text: str) -> str:
