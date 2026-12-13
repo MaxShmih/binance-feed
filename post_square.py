@@ -543,12 +543,14 @@ def _proxy_empty_retries() -> int:
 
 
 def _groq_max_tokens() -> int:
-    raw = os.environ.get("GROQ_MAX_TOKENS", "450").strip()
+    # Reasoning models (gpt-oss) spend most tokens thinking before the post;
+    # a small budget leaves the post cut off or replaced by the reasoning text.
+    raw = os.environ.get("GROQ_MAX_TOKENS", "2000").strip()
     try:
         n = int(raw)
     except ValueError:
-        return 450
-    return max(120, min(n, 700))
+        return 2000
+    return max(120, min(n, 4000))
 
 
 def _groq_generation_attempts() -> int:
@@ -609,6 +611,19 @@ def _llm_complete(
             last_finish = getattr(choice, "finish_reason", None)
             last_model = getattr(resp, "model", None) or try_model
             raw = (choice.message.content or "").strip()
+            reasoning = (
+                getattr(choice.message, "reasoning", None)
+                or getattr(choice.message, "reasoning_content", None)
+                or ""
+            ).strip()
+            if last_finish == "length" or (reasoning and raw == reasoning):
+                # Cut off mid-post, or the proxy returned the model's reasoning as content.
+                print(
+                    f"{provider_label}: unusable response attempt {attempt + 1}/{empty_retries} "
+                    f"model={last_model!r} finish_reason={last_finish!r}",
+                    file=sys.stderr,
+                )
+                raw = ""
             text = _strip_wrapping(raw)
             if text:
                 if attempt > 0 or try_model != model:
