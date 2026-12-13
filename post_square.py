@@ -874,43 +874,6 @@ def _run_for_account(*, cfg: _AccountCfg, snapshot: str, dry_run: bool) -> str |
     return url
 
 
-def _repeat_alert_hours() -> float:
-    raw = os.environ.get("TG_REPEAT_ALERT_HOURS", "6").strip()
-    try:
-        return max(0.0, float(raw))
-    except ValueError:
-        return 6.0
-
-
-def _alert_state_path() -> Path:
-    raw_dir = os.environ.get("POST_FINGERPRINT_DIR", "").strip()
-    base = Path(raw_dir) if raw_dir else (_ROOT / "data")
-    base.mkdir(parents=True, exist_ok=True)
-    return base / "last_failure_alert.json"
-
-
-def _should_send_failure_alert(text: str) -> bool:
-    """Send a failure summary only when it changed or the mute window has passed."""
-    path = _alert_state_path()
-    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
-    now = time.time()
-    try:
-        prev = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        prev = {}
-    if prev.get("d") == digest and now - float(prev.get("ts", 0)) < _repeat_alert_hours() * 3600:
-        return False
-    path.write_text(json.dumps({"d": digest, "ts": now}), encoding="utf-8")
-    return True
-
-
-def _clear_failure_alert() -> None:
-    try:
-        _alert_state_path().unlink(missing_ok=True)
-    except OSError:
-        pass
-
-
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         try:
@@ -1003,18 +966,10 @@ def main() -> None:
     if failures:
         for f in sorted(failures):
             summary_lines.append(f"ERR {f}")
-    summary = "\n".join(summary_lines)
-    if failures and not published:
-        if _should_send_failure_alert(summary):
-            send_telegram(summary + f"\n(same error is muted for {_repeat_alert_hours():g}h)")
-        else:
-            print("Telegram: same failure as last alert, muted.", file=sys.stderr)
-    else:
-        _clear_failure_alert()
-        send_telegram(summary)
+    send_telegram("\n".join(summary_lines))
 
     if failures:
-        # Exit non-zero so cron can alert; Telegram is already attempted per-account on known failures.
+        # Exit non-zero so the Actions run shows as failed; Telegram summary above lists every error.
         print("Some accounts failed:\n- " + "\n- ".join(failures), file=sys.stderr)
         sys.exit(2)
 

@@ -16,7 +16,7 @@ on:
 permissions:
   contents: read
 
-# Overlapping runs would overwrite each other's state cache (fingerprints, alert mute).
+# Overlapping runs would overwrite each other's state cache (post fingerprints).
 concurrency:
   group: near-square-post
   cancel-in-progress: false
